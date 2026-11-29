@@ -15,6 +15,7 @@ import { HealthChips, worstSeverity } from "../ui/HealthFindings";
 import { AppLink } from "../ui/AppLink";
 import { idToPath } from "../../constants";
 import { VramBreakdownBar } from "../ui/VramBreakdownBar";
+import { MacPhysicalMemoryBar } from "../ui/MacPhysicalMemoryBar";
 import { HEADROOM_THRESHOLDS_MB, computeVramBreakdown, memoryModelFor, type VramBreakdownContext } from "../../shared/vramBreakdown";
 import { ImageIcon, PowerOnIcon } from "../ui/icons";
 import { formatCtx } from "./fleetStats";
@@ -127,7 +128,7 @@ function SparkCardImpl({
   temperatureUnit: Unit;
   onSelect?: (id: string) => void;
 }) {
-  const { t } = useTranslation("overview");
+  const { t, i18n } = useTranslation("overview");
   const gpu = spark.metrics.gpu;
   const um = spark.metrics.unifiedMemory;
   const online = spark.online;
@@ -181,7 +182,7 @@ function SparkCardImpl({
       : null;
   const macPower =
     spark.kind === "mac"
-      ? honestValue(spark, "gpu.power", `${power?.draw ?? 0} W · sys ${power?.systemDraw ?? 0} W`, {
+      ? honestValue(spark, "gpu.power", t("card.macPower", { gpu: power?.draw ?? 0, system: power?.systemDraw ?? 0 }), {
           fallbackForNonDgx: macNoPowermetrics,
         })
       : null;
@@ -278,6 +279,10 @@ function SparkCardImpl({
   const showTps = role !== "worker" && !!llm;
   const isStrata = llm?.backend === "strata";
   const isTensorFold = llm?.backend === "tensorfold";
+  // Pico publishes counters only on a front end that serves /metrics; without them a 0 is not a
+  // measurement, so the card shows no figure rather than a measured-looking zero.
+  const isPico = llm?.backend === "pico";
+  const picoUnmeasured = isPico && llm?.generationTpsSource == null;
   const completedPrefill = llm?.prefillTpsSource?.startsWith("completed-") === true;
   // Engines that report requests (TensorFold, Strata, …) used to hide their parallelism behind
   // "N running": a unit set to --parallel 4 and one set to 8 read the same. Name the capacity too.
@@ -293,15 +298,22 @@ function SparkCardImpl({
     parallel != null && llm?.requestsRunning != null ? t("card.parallelRequests", { count: parallel }) : undefined;
   // TensorFold's shared cache: how much of the pool is reserved and how much is kept, from the
   // engine's own accounting. Absent for engines or builds that report no cache group.
-  const cache = llm?.cache?.pool ? llm.cache : null;
-  const cacheCapacity = cache?.pool?.capacityPositions ?? 0;
+  const cache = llm?.cache;
+  const pool = cache?.pool;
+  const cacheCapacity = pool?.capacityPositions ?? 0;
   const cachePct = (n: number) => (cacheCapacity > 0 ? Math.round((n / cacheCapacity) * 100) : 0);
-  const cacheChip = cache
-    ? `${cachePct(cache.pool!.activeReservedPositions)}% active · ${cachePct(cache.pool!.retainedPrefixPositions)}% kept`
+  const cacheChip = pool
+    ? t("card.cacheChip", { active: cachePct(pool.activeReservedPositions), kept: cachePct(pool.retainedPrefixPositions) })
     : null;
-  const cacheChipTitle = cache
-    ? `Shared pool ${cache.pool!.capacityPositions.toLocaleString()} positions, ${cache.contextLimitPositions?.toLocaleString() ?? "?"} per request, ${cache.streamCapacity ?? "?"} streams; ` +
-      `snapshot store ${cache.promptState?.enabled ? `${cache.promptState.heldBytes ?? 0} of ${cache.promptState.budgetBytes ?? 0} bytes` : "not reported"}`
+  const cacheChipTitle = cache && pool
+    ? t("card.cacheChipTitle", {
+        capacity: pool.capacityPositions.toLocaleString(i18n.resolvedLanguage),
+        context: cache.contextLimitPositions?.toLocaleString(i18n.resolvedLanguage) ?? "?",
+        streams: cache.streamCapacity ?? "?",
+        store: cache.promptState?.enabled
+          ? t("card.cacheStoreBytes", { held: cache.promptState.heldBytes ?? 0, budget: cache.promptState.budgetBytes ?? 0 })
+          : t("card.cacheStoreUnreported"),
+      })
     : undefined;
 
   const chips = (
@@ -385,7 +397,9 @@ function SparkCardImpl({
         <>
           <div className="ov-sc__body">
             <div className="ov-sc__stats">
-              {cards ? (
+              {um?.memoryPressure !== undefined ? (
+                <MacPhysicalMemoryBar memory={um} />
+              ) : cards ? (
                 cards.map((card) => <GpuCardBar key={card.index} card={card} fmtTemp={fmtTemp} />)
               ) : breakdown ? (
                 <VramBreakdownBar
@@ -411,7 +425,7 @@ function SparkCardImpl({
                   color={ringColor}
                 />
               )}
-              {spark.kind === "host" && spark.metrics.ram?.total ? (
+              {spark.kind === "host" && um?.memoryPressure === undefined && spark.metrics.ram?.total ? (
                 <Bar
                   label={t("card.ram")}
                   caption={`${fmtStorage(spark.metrics.ram.used, false)} / ${fmtStorage(spark.metrics.ram.total, true)}`}
@@ -523,6 +537,8 @@ function SparkCardImpl({
                     <span className="ov-tps__dots" aria-hidden />
                     <small>{t("card.decoding")}</small>
                   </div>
+                ) : picoUnmeasured ? (
+                  <div className="big-num ov-tps__num" title={t("card.picoNoCountersHelp")}>—</div>
                 ) : (
                   <div className="big-num ov-tps__num">{llm.generationTps.toFixed(1)}<small>{t("card.tokPerSecond")}</small></div>
                 )}
@@ -561,7 +577,9 @@ function SparkCardImpl({
                 {isTensorFold && !completedPrefill && llm.prefillTps <= 0 && <small className="text-muted">{t("card.notMeasuredLive")}</small>}
                 {llm.measurementValid !== false && completedPrefill && (
                   <small className="text-muted" title={t("card.completedPrefillHelp")}>
-                    {t("card.effectiveIncludesCached")}
+                    {llm.prefillTpsSource === "completed-split"
+                      ? t("card.completedPrefillSplit")
+                      : t("card.effectiveIncludesCached")}
                   </small>
                 )}
                 {isStrata && llm.prefillTps > 0 && <small className="text-muted">{t("card.lastReportedMean")}</small>}

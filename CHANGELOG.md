@@ -10,12 +10,43 @@ Format: version sections are listed newest first.
 ## [Unreleased]
 
 ### Added
-- Show an Installed badge in Edit Spark when the spark-attic service is detected.
+- **History shows an Active avg for decode and prefill.** The whole-window Avg counts idle polls; the Decode and Prefill charts now also show the mean of the polls that moved tokens, carried exactly through the 1-minute and 15-minute tiers. A fully idle range, or one with legacy buckets that lack the count, shows no active average. Thanks @markyu0401 (#439, #428).
+- **llama-swap is recognised and its loaded engine fills the card.** [llama-swap](https://github.com/mostlygeek/llama-swap) answers `owned_by: "llama-swap"` on `/v1/models` and lists every configured model, loaded or not, so the card showed the first configured model (often an unloaded one) as a generic vLLM server with no rates. The probe now reads llama-swap's `/running` for the loaded model and its engine's address (`proxy`), and probes that engine on its own port — over its own SSH forward when only SSH reaches it — so the engine's reader (TensorFold, vLLM, …) reports the model, rates, KV and requests on the configured llama-swap port. It never polls through llama-swap's `/upstream/<model>/…` proxy, where every request resets the model's TTL and could start an unloaded model. While nothing is loaded the card is available with no model; while a model is starting, its engine is not on llama-swap's loopback, or the engine is not answering yet, the card names the model and marks the rates unmeasured. Only the first running model is shown, and benchmarks still go through the llama-swap port.
+- Opt-in, read-only JSON training reports on a dedicated Training page. One collector reads only `training-progress.json` directly inside explicit output folders; worker-reported stages, counters, metrics and ETA retain unknown/stale semantics and bounded retention. Includes a synthetic example and English/Simplified Chinese UI. First slice of #387.
+
+### Changed
+- More of the interface is translated into Simplified Chinese: Mac GPU thermal pressure, live LLM cache telemetry, Spark cache history and model discovery, newer Quality bench results and share categories, and fleet wall-meter labels. With three or more distinct wall meters the English label list now reads "A, B, and C". Thanks @oscarlius (#317, #318, #320, #322, #323).
 
 ### Fixed
+- llama-swap: the probe of the engine behind a llama-swap no longer follows a second llama-swap, so two instances whose `/running` point at each other cannot build probes without end.
+
+### Security
+- Bump body-parser to 2.4.0, qs to 6.17.1 and undici to 8.13.1 (lockfile only, same major versions). Thanks @maxazcona (#431).
+
+## [2.91.0] — 2026-11-22
+
+### Changed
+- **Storage Manager works on Linux GPU hosts**, not only DGX Sparks. Any Linux unit reached over SSH can be analysed, cleaned and have its Docker images managed; Windows and macOS units are still not offered.
+- Install spark-attic v0.1.6 (was v0.1.4). It adds the Ubuntu firmware-console display fix from 0.1.5; the status file and the installer's `--check`/`--plain` flags are unchanged.
+- **The local unit no longer starts nvidia-smi on every poll.** Each GPU poll ran three `nvidia-smi` queries (GPU metrics, memory, compute apps) and each bandwidth poll a one-shot `nvidia-smi dmon -c 1` that blocked for a second, every one through `nsenter` and `sh` in Docker. The GPU and memory fields are now one `nvidia-smi --query-gpu … -lms <GPU interval>` process and bandwidth one continuous `nvidia-smi dmon -d <seconds>`, supervised by the collector: output is read line by line, a sample older than three intervals (at least 3 s) is reported as missing rather than repeated, an exited reader is restarted with backoff (1 s doubling to 30 s), a silent one is killed and restarted, and the readers are stopped with the monitor and on exit. The process list (`--query-compute-apps`) is still a one-shot query, at most every `POLL_INTERVAL_COMPUTE_APPS` (default 5 s), because an empty list cannot be told apart from a stalled loop. A `dmon` reader that fails three times in a row within 10 s of starting and without a single data line is treated as unsupported and not restarted (GB10 with driver 580.159.03 has no `dmon -s B`), so it cannot crash-loop. One-shot collectors (the connectivity test) keep the previous per-call path. Thanks @iha-siv (#385).
+
+### Added
+- **Remove agent junk** (Storage → Remove agent junk). Finds what coding agents left behind in earlier sessions: agent worktrees, temporary folders in `/tmp` and `/var/tmp`, session logs and state (Claude Code, Codex, Gemini CLI, opencode, Continue), old VS Code / Cursor / Windsurf server versions, scratch scripts, `.bak`/`.orig` copies and reports never added to git, and npx/pip/uv/browser download caches. Each item gets a smart guess (Junk, Probably junk, Check first, Keep) from where it is, its age and its git state; **Smart pick** ticks only what is clearly junk. Files git tracks are never listed, and anything changed today, a worktree with uncommitted changes, a transcript folder holding saved memory and the editor server in use are never pre-ticked. The search only reads, never as administrator; removing uses the ordinary bulk delete with its checks and typed confirmation. API: `GET /api/sparks/:id/storage/agent-junk`.
+- Show an Installed badge in Edit Spark when the spark-attic service is detected.
+- The occupancy helper reads DSH 0.2.2 (token-to-cookie sign-in, `session/list`); the DSH launch token is refused over plain http to a non-loopback host. Thanks @100menotu001 (#397).
+- macOS units show physical memory and the native memory-pressure level; health findings follow that pressure, and fall back to memory headroom when it cannot be read. Thanks @ezoushen (#427).
+- **ignis engines are recognised and report their own metrics.** [ignis](https://github.com/gpillon/ignis) answers `owned_by: "ignis"` on `/v1/models` and was shown as a generic vLLM server with no rates, because its Prometheus text is at `/ui/metrics` on the API port (its `/metrics` is a separate loopback listener) under `ignis_*` names. The probe now labels the backend, reads the engine version from `ignis_build_info`, and reports live decode tok/s (from `ignis_decoded_tokens_total`, which moves as tokens are emitted), output-token totals, running and queued requests against the model card's `decode_lanes`, KV pool use and size, draft acceptance and TTFT / end-to-end p95. ignis publishes no prompt or prefill token counters, so prefill tok/s and input totals are left unreported, not shown as 0 work. Counter reads up to 30 s apart are measured, since one stopped engine on another port of the same unit stretches every probe round to about 10 s. Thanks @mfelker (#419).
+- **Pico counters: decode, the prefill split and the request gauges.** A Pico front end that serves `GET /metrics` (pico-dgx-ds4's `dsfront`) publishes `tensorfold:`-prefixed counters, which the probe reads through the TensorFold reader. Decode is the `generation_tokens_total` (+ `generation_tokens_running`) diff, labelled **window** because it advances as requests finish; prefill is `(prompt_tokens_total − prompt_tokens_cached_total) / request_prefill_seconds_sum` over the last minute of finished requests, shown as the **Cached** / **Uncached** split; and `requests_running` / `requests_waiting` fill the requests tile. A build without `/metrics` answers 404 and behaves exactly as before, so no other engine's series or labels change. The scrape itself is [@Robert Ung](https://github.com/robertung88)'s work (`f5e3f7b`, `f8b5046`); the endpoint it reads is [@100menotu001](https://github.com/100menotu001)'s ([pico-dgx-ds4#12](https://github.com/Picom-code/pico-dgx-ds4/pull/12)).
+
+### Fixed
+- **Unmeasured memory bandwidth is `null`, not 0 GB/s.** A failed, unsupported or unparsable `nvidia-smi dmon` read on the local unit left `unifiedMemory.bandwidth.current` at 0, which the API reported as a measured 0 GB/s (the panel only hid it). It is now `null` in that case, and an N/A (`-`) column is no longer counted as 0. Thanks @iha-siv (#385).
+- Keep the fleet energy series when a unit is offline: hours are integrated over the nodes that reported and labelled "at least n/m" (#359). Thanks @markyu0401 (#425).
+- Label the energy-per-token panels as energy intensity, lower is better (#341). Thanks @kings-avathar54 (#420).
 - Show installation success and failure beside the install button, including CUDA_ERROR_OUT_OF_MEMORY when validation detects it.
 
 - Show the spark-attic install button before monitoring is saved, and enable it as soon as the option is checked. Installation enables monitoring after confirmation.
+- **Pico's counter-derived decode rate was hidden.** (Thanks @vesatikkanen, #421.) A Pico front end that publishes counters yields a `window` decode rate, but the panel and the overview card only rendered `probe-sample` and `dashboard-stream` figures for Pico and showed an em dash for everything else. A measured rate is now shown; the em dash is kept for a build that publishes nothing at all.
+- **The completed-prefill label claimed cached tokens were included.** A `completed-split` prefill rate is computed tokens only (cached tokens are the separate Cached prefill figure), so it now reads *Computed tokens · cached excluded* instead of *Effective rate · includes cached tokens*.
 
 ## [2.90.1] — 2026-11-17
 
@@ -27,7 +58,6 @@ Format: version sections are listed newest first.
 ### Fixed
 - Build the replacement image before recreating the service, retry the Node base image from Docker Hub if the default registry fails, and refresh the host-mounted frontend bundle from the image.
 - Make the spark-attic help control accessible by click or keyboard without toggling monitoring.
-
 
 ## [2.90.0] — 2026-11-12
 

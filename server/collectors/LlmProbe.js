@@ -18,6 +18,13 @@ const TUNNEL_DROP_AFTER_FAILURES = 5;
 const TUNNEL_RETRY_MIN_MS = 60_000;
 const TUNNEL_RETRY_MAX_MS = 15 * 60_000;
 const REDETECT_INTERVAL_MS = 60_000;
+/**
+ * Longest gap between two ignis counter reads that still yields a rate. A unit's ports are
+ * probed as one round that waits for its slowest port, so a stopped engine on another port
+ * that times out stretches every round to about 10 s; the delta over the real elapsed time
+ * is still the true average rate, and a 10 s cut-off would discard nearly every sample.
+ */
+const IGNIS_MAX_SAMPLE_GAP_SEC = 30;
 /** How long a vLLM `/version` answer is reused before it is asked for again. */
 const ENGINE_VERSION_TTL_MS = 10 * 60_000;
 
@@ -57,7 +64,7 @@ const TENSORFOLD_CACHED_PROMPT_COUNTERS = [
   "prefix_cache_hits_total",
 ];
 /** owned_by values that are exactly an engine's own name (each is also its backend type). */
-const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer"]);
+const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "llama-swap"]);
 /** Current SGLang names first. Deprecated aliases still work but log a warning per hit. */
 const SGLANG_SERVER_INFO_PATHS = ["/server_info", "/get_server_info"];
 const SGLANG_MODEL_INFO_PATHS = ["/model_info", "/get_model_info"];
@@ -110,6 +117,24 @@ export function normalizeModelId(id) {
   return s;
 }
 
+/**
+ * Port of a llama-swap `/running` entry's `proxy` when the engine listens on the same machine as
+ * llama-swap (plain http on loopback), else null: an engine elsewhere is not this unit's to probe.
+ * @param {unknown} proxy
+ * @returns {number | null}
+ */
+export function llamaSwapEnginePort(proxy) {
+  let url;
+  try {
+    url = new URL(String(proxy));
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:") return null;
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return null;
+  return Number(url.port) || null;
+}
+
 /** True when `id` looks like a Hugging Face hub cache directory (models--org--name). */
 export function isHfHubCachePath(id) {
   if (id == null) return false;
@@ -158,9 +183,23 @@ export class LlmProbe {
     this._tunnelOpening = false;
     /** Replaceable in tests. */
     this._openTunnel = openSshLlmTunnel;
+    /** Probe of the engine behind a llama-swap on this port (see _probeLlamaSwap); null otherwise. */
+    this._engineProbe = null;
+    /** Builds that probe; replaceable in tests. */
+    this._newEngineProbe = (enginePort) =>
+      new LlmProbe(this.spark, enginePort, {
+        ...options,
+        // A bench or Showcase runs against this (llama-swap) port, not the engine's.
+        liveDecodeTps: this._liveDecodeTps ? () => this._liveDecodeTps(this.port) : undefined,
+        // The engine probe never follows another llama-swap: two whose /running point at each
+        // other would otherwise build probes without end.
+        nestedEngine: true,
+      });
+    /** True for the probe of the engine behind a llama-swap. */
+    this._nestedEngine = options.nestedEngine === true;
 
     // State
-    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'flare' | 'pico' | null
+    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'flare' | 'pico' | 'llama-swap' | null
     this.serverIsOpenAI = null; // true = OpenAI-compatible
     /** Whether /v1/models (or /slots) answered without credentials. null = unknown. */
     this.authOpen = null;
@@ -334,6 +373,8 @@ export class LlmProbe {
     this._localsBase = null;
     /** Splash: the last scrape's decode and prefill counters; null until one is read. */
     this._splashBase = null;
+    /** ignis: the last scrape's emitted-token counter; null until one is read. */
+    this._ignisBase = null;
 
     this._consecutiveFailures = 0;
     this._lastDetectAt = 0;
@@ -455,7 +496,11 @@ export class LlmProbe {
         this._lastDetectAt = Date.now();
       }
 
-      if (this.serverIsOpenAI === false) {
+      if (this.backendType === "llama-swap") {
+        const snap = await this._probeLlamaSwap();
+        this._noteSuccess();
+        return snap;
+      } else if (this.serverIsOpenAI === false) {
         const snap = await this._probeLlamaCpp();
         this._noteSuccess();
         return snap;
@@ -537,6 +582,7 @@ export class LlmProbe {
   /** Release the SSH forward (monitor stopped, port removed). */
   dispose() {
     this._closeTunnel();
+    this._dropEngineProbe();
     this.baseUrl = this._directBase;
   }
 
@@ -559,6 +605,7 @@ export class LlmProbe {
   }
 
   _resetDetection() {
+    this._dropEngineProbe();
     this.serverIsOpenAI = null;
     this.backendType = null;
     this.authOpen = null;
@@ -600,6 +647,7 @@ export class LlmProbe {
     this._seedNext = false;
     this._localsBase = null;
     this._splashBase = null;
+    this._ignisBase = null;
     this.slotState.clear();
     this._mlxServeLive = null;
     this.lastTokenCounts = { input: 0, output: 0 };
@@ -669,14 +717,29 @@ export class LlmProbe {
       try {
         const healthRes = await this._fetch(`${this.baseUrl}/health`);
         if (healthRes.ok) {
-          const health = await healthRes.json();
-          if (health?.service === "strata") {
+          let health = await healthRes.json();
+          const isPlain = (v) => v != null && typeof v === "object" && !Array.isArray(v);
+          let mayaShape = false;
+          let fingerprintRead = false;
+          if (isPlain(health) && health.service === undefined &&
+            health.status === "ok" && health.max_context != null) {
+            mayaShape = true;
+            try {
+              const statusRes = await this._fetch(`${this.baseUrl}/v1/status`);
+              if (statusRes.ok) {
+                const st = await statusRes.json();
+                fingerprintRead = isPlain(st);
+                if (isPlain(st) && st.service) health = st;
+              }
+            } catch {}
+          }
+          if (health?.service === "strata" || health?.service === "maya") {
             this.serverIsOpenAI = true;
             this.backendType = "strata";
             return;
           }
-          // A JSON object that is not Strata's means another server took the port.
-          otherServer = health != null && typeof health === "object" && !Array.isArray(health);
+          otherServer = isPlain(health) &&
+            !(mayaShape && !fingerprintRead && health.service === undefined);
         }
       } catch { /* continue with the other backend signatures */ }
       // A transient health failure must not demote a known Strata to its
@@ -705,7 +768,9 @@ export class LlmProbe {
       this.backendType !== "freetoken" &&
       this.backendType !== "radiance" &&
       this.backendType !== "flare" &&
-      this.backendType !== "pico"
+      this.backendType !== "pico" &&
+      this.backendType !== "ignis" &&
+      this.backendType !== "llama-swap"
     ) {
       const slotUrl = `${this.baseUrl}/slots`;
       try {
@@ -808,6 +873,8 @@ export class LlmProbe {
       if (/tensorfold/i.test(ownedBy)) return "tensorfold";
       // ninfer reports owned_by: "ninfer" and serves ninfer_* Prometheus series on /metrics.
       if (/ninfer/i.test(ownedBy)) return "ninfer";
+      // ignis (gpillon/ignis) reports owned_by: "ignis" and serves ignis_* series on /ui/metrics.
+      if (/^ignis$/i.test(ownedBy)) return "ignis";
       // FreeToken reports owned_by: "FreeToken".
       if (/freetoken/i.test(ownedBy)) return "freetoken";
       // Radiance (native RDNA engine) reports owned_by: "radiance" and serves vLLM-format /metrics.
@@ -1019,6 +1086,72 @@ export class LlmProbe {
     );
   }
 
+  // ─── llama-swap (mostlygeek/llama-swap) ──────────────────
+  /**
+   * llama-swap lists every configured model on /v1/models and loads one on demand. Its
+   * `/running` names the loaded model and the engine's own address; that engine is probed
+   * there by a probe of its own, so its reader (TensorFold, vLLM, …) fills the card. Nothing
+   * goes through llama-swap's proxy (`/upstream/<model>/…`), where every poll would reset the
+   * model's TTL and could start a model that is not loaded.
+   *
+   * llama-swap answering is enough for an available card: while nothing is loaded, a model is
+   * starting, or its engine is not reachable yet, the card names what llama-swap reports and
+   * marks the rates unmeasured. Only the first `/running` entry is shown.
+   */
+  async _probeLlamaSwap() {
+    const res = await this._fetch(`${this.baseUrl}/running`);
+    if (this._noteAuthStatus(res.status) === "auth") {
+      this._dropEngineProbe();
+      return this._getSnapshot();
+    }
+    if (!res.ok) throw new Error(`llama-swap /running answered ${res.status}`);
+    const body = await res.json();
+    const run = Array.isArray(body?.running) ? body.running[0] : null;
+    const model = typeof run?.model === "string" && run.model.trim() ? run.model.trim() : null;
+    if (!model) return this._llamaSwapNameOnly(null, null);
+    if (run.state !== "ready") return this._llamaSwapNameOnly(model, `llama-swap: ${model} is ${run.state || "not ready"}`);
+    const enginePort = llamaSwapEnginePort(run.proxy);
+    if (enginePort == null || enginePort === this.port) {
+      return this._llamaSwapNameOnly(model, "llama-swap: the engine is not on this unit's loopback");
+    }
+    if (this._nestedEngine) {
+      return this._llamaSwapNameOnly(model, "llama-swap: an engine behind another llama-swap is not followed");
+    }
+    if (this._engineProbe?.port !== enginePort) {
+      this._dropEngineProbe();
+      this._engineProbe = this._newEngineProbe(enginePort);
+    }
+    // SparkMonitor swaps in an edited spark object without rebuilding its probes.
+    this._engineProbe.spark = this.spark;
+    this._engineProbe.setPort(enginePort);
+    const snap = await this._engineProbe.probe();
+    if (!snap.available) {
+      return this._llamaSwapNameOnly(model, `llama-swap: the engine of ${model} (port ${enginePort}) is not answering`, false);
+    }
+    // llama-swap's id is the one clients request; the engine may serve under another name.
+    return { ...snap, port: this.port, modelId: model, posture: this._buildPosture() };
+  }
+
+  /**
+   * Snapshot from llama-swap alone. `unmeasured` names why there are no rates; null means
+   * nothing is loaded, which is a measured idle state.
+   * @param {string | null} model
+   * @param {string | null} unmeasured
+   * @param {boolean} [dropEngine=true] keep the engine probe while its tunnel comes up
+   */
+  _llamaSwapNameOnly(model, unmeasured, dropEngine = true) {
+    if (dropEngine) this._dropEngineProbe();
+    this.modelId = model;
+    this.models = model ? [model] : [];
+    if (unmeasured) this._markUnmeasured(unmeasured);
+    return this._getSnapshot();
+  }
+
+  _dropEngineProbe() {
+    this._engineProbe?.dispose();
+    this._engineProbe = null;
+  }
+
   // ─── OpenAI-compatible path (vLLM/sglang/ds4) ────────────
   async _probeOpenAICompatible() {
     const now = Date.now();
@@ -1031,6 +1164,7 @@ export class LlmProbe {
     let flareCard = false;
     let flareInfo = null;
     let servedModelId = null;
+    let decodeLanes = null;
     this.models = [];
     try {
       const modelsRes = await this._fetch(`${this.baseUrl}/v1/models`);
@@ -1057,6 +1191,8 @@ export class LlmProbe {
         this.contextLength =
           model?.max_model_len ?? model?.context_length ?? null;
         owned = model?.owned_by;
+        // ignis: concurrent decode lanes of the loaded model (its request slots).
+        decodeLanes = LlmProbe._positiveNumber(model?.decode_lanes);
         flareCard = LlmProbe._modelsLookLikeFlare(validModels);
         flareInfo = flareCard ? model.flare : null;
       }
@@ -1081,6 +1217,8 @@ export class LlmProbe {
         this.backendType = "pico";
       } else if (/ninfer/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "ninfer";
+      } else if (/^ignis$/i.test(owned) && this.backendType !== "ds4") {
+        this.backendType = "ignis";
       } else if (/freetoken/i.test(owned) && this.backendType !== "ds4") {
         this.backendType = "freetoken";
       } else if (/radiance/i.test(owned) && this.backendType !== "ds4") {
@@ -1128,6 +1266,21 @@ export class LlmProbe {
     // per-pool KV-cache ratios and spec-decode draft/accepted counters per position.
     if (this.backendType === "ninfer") {
       await this._applyNinferMetrics(dtSec);
+      return this._getSnapshot();
+    }
+
+    // ignis: its Prometheus text is at /ui/metrics on the API port (the engine's own /metrics
+    // listener is a separate loopback port). The model card names the decode lanes.
+    if (this.backendType === "ignis") {
+      try {
+        const res = await this._fetch(`${this.baseUrl}/ui/metrics`);
+        if (res.ok) this._applyIgnisMetrics(await res.text(), dtSec);
+        else this._markUnmeasured(`metrics endpoint answered ${res.status}`);
+      } catch {
+        this._markUnmeasured("metrics request failed");
+      }
+      this.slotsTotal = decodeLanes != null ? Math.round(decodeLanes) : 0;
+      this.slotsActive = this.requestsRunning != null ? Math.round(this.requestsRunning) : 0;
       return this._getSnapshot();
     }
 
@@ -1952,6 +2105,77 @@ export class LlmProbe {
     const accept = this._getPromMetric(txt, "splash_draft_acceptance_ratio");
     this.mtpAcceptanceRate = accept == null ? null : Math.round(accept * 10000) / 10000;
     if (this._getPromMetric(txt, "splash_ready") === 1) this.gpuMemoryUtilization = 1;
+  }
+
+  /**
+   * Apply ignis (gpillon/ignis) Prometheus text, served at /ui/metrics on the API port.
+   *
+   * Decode tok/s is the delta of `ignis_decoded_tokens_total`, which counts each token as it
+   * is emitted, so it moves during a long generation; `ignis_generated_tokens_total` only
+   * moves when a request completes and would read 0 until then. ignis publishes no prompt
+   * or prefill token counters, so prefill tok/s and the input side of the token ledger stay
+   * unreported rather than guessed. Samples up to IGNIS_MAX_SAMPLE_GAP_SEC apart are measured.
+   * @param {string} txt
+   * @param {number} dtSec
+   */
+  _applyIgnisMetrics(txt, dtSec) {
+    // A counter is a finite, non-negative number; a series that is absent or malformed is not 0.
+    const counter = (name) => {
+      const v = this._getPromMetric(txt, name);
+      return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+    };
+    const version = /^ignis_build_info\{[^}]*\bversion="([^"]+)"[^}]*\}/m.exec(String(txt || ""));
+    if (version) this.engineVersion = version[1].trim() || this.engineVersion;
+
+    const decoded = counter("ignis_decoded_tokens_total");
+    if (decoded == null) {
+      this._markUnmeasured("metrics had no ignis token counters");
+      return;
+    }
+    const before = this._ignisBase;
+    let why = null;
+    if (this._seedNext) why = "re-seeding counters after an interruption";
+    else if (!before) why = "no earlier sample to measure against";
+    else if (!(dtSec > 0 && dtSec < IGNIS_MAX_SAMPLE_GAP_SEC)) why = "no earlier sample within 30 s to measure against";
+    else if (decoded < before.out) why = "engine counters restarted";
+    this._seedNext = false;
+    this._ignisBase = { out: decoded };
+    if (why) {
+      // No rate on this poll, and it says so; the next one measures against these counters.
+      this._markUnmeasured(why, { reseed: false });
+    } else {
+      this.measurementValid = true;
+      this.measurementError = null;
+      this.generationTps = Math.round(((decoded - before.out) / dtSec) * 100) / 100;
+    }
+    this.totalOutputTokens = decoded;
+
+    // Scheduler gauges are labelled by state.
+    const running = this._getPromMetricLabeled(txt, "ignis_scheduler_requests", "state", "running");
+    const waiting = this._getPromMetricLabeled(txt, "ignis_scheduler_requests", "state", "waiting");
+    this.requestsRunning = running == null ? null : Math.round(running);
+    this.requestsWaiting = waiting == null ? null : Math.round(waiting);
+
+    // KV pool: pages reserved by running requests and retained (cached) conversations.
+    const poolPages = counter("ignis_kv_pool_pages");
+    const usedPages = counter("ignis_kv_pool_used_pages");
+    const pageBytes = counter("ignis_kv_page_bytes");
+    this.kvCacheUsage = poolPages && usedPages != null ? Math.min(1, Math.max(0, usedPages / poolPages)) : null;
+    this.kvCacheMemoryBytes = poolPages && pageBytes ? Math.round(poolPages * pageBytes) : null;
+    const weightBytes = this._getPromMetricLabeled(txt, "ignis_vram_reserved_bytes", "line", "weights");
+    this.weightsGb = weightBytes ? Math.round((weightBytes / 1e9) * 100) / 100 : null;
+
+    const drafted = counter("ignis_speculative_drafted_tokens_total");
+    const accepted = counter("ignis_speculative_accepted_tokens_total");
+    this.mtpAcceptanceRate =
+      drafted && accepted != null ? Math.round((accepted / drafted) * 10000) / 10000 : null;
+
+    const ttftHist = this._parseHistogram(txt, "ignis_request_ttft_seconds", "ignis_request_ttft_seconds_count");
+    const ttftP95 = this._histogramQuantile(ttftHist.buckets, ttftHist.total, 0.95);
+    this.ttftP95Seconds = ttftP95 == null ? null : Math.round(ttftP95 * 1000) / 1000;
+    const e2eHist = this._parseHistogram(txt, "ignis_request_duration_seconds", "ignis_request_duration_seconds_count");
+    const e2eP95 = this._histogramQuantile(e2eHist.buckets, e2eHist.total, 0.95);
+    this.e2eP95Seconds = e2eP95 == null ? null : Math.round(e2eP95 * 1000) / 1000;
   }
 
   /**
@@ -4114,13 +4338,14 @@ export class LlmProbe {
       modelId: this.models.length > 1 ? this.models[0] : this.modelId || null,
       modelPath: this.modelPath || null,
       /**
-       * Only vLLM and TensorFold report a version we read today; other backends stay null.
+       * Only vLLM, TensorFold and ignis report a version we read today; other backends stay null.
        * A probe that is no longer measuring (the endpoint closed, or an API key was added so
        * authOpen is false) must not keep presenting the version it last read, for the same
        * reason `models` is cleared below.
        */
       engineVersion:
-        metricsLive && (this.backendType === "vllm" || this.backendType === "tensorfold")
+        metricsLive &&
+        (this.backendType === "vllm" || this.backendType === "tensorfold" || this.backendType === "ignis")
           ? this.engineVersion
           : null,
       models: metricsLive ? [...this.models] : [],
