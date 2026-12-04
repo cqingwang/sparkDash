@@ -1519,7 +1519,6 @@ export class LlmProbe {
       if (this._tensorfoldScrapedCounters === true && !prefillAdvanced) {
         this.prefillTps = 0;
         this.prefillTpsSource = null;
-        this.prefillActive = false;
         this.perStreamPrefillTps = null;
         this.uncachedPrefillTps = 0;
         this.cachedPrefillTps = 0;

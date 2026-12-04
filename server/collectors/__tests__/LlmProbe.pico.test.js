@@ -251,6 +251,46 @@ test("Pico running tokens make decode live while the completed total stays froze
   assert.equal(done.decodeActive, false);
 });
 
+test("Pico clears a stale prefill rate without clearing an active prefill", async () => {
+  let body = DSFRONT_METRICS({ running: 1, waiting: 0, gen: 100, prompt: 1000, cached: 900, prefillSum: 0.5, prefillCount: 1 })
+    .replace(
+      "# TYPE tensorfold:generation_tokens_total counter",
+      "# TYPE tensorfold:generation_tokens_running gauge\n" +
+        "tensorfold:generation_tokens_running 0\n" +
+        "# TYPE tensorfold:generation_tokens_total counter"
+    );
+  const probe = new LlmProbe({ lanIp: "127.0.0.1" }, 8888);
+  probe._fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/v1/models") {
+      return { ok: true, status: 200, json: async () => PICO_MODELS, text: async () => JSON.stringify(PICO_MODELS) };
+    }
+    if (path === "/metrics") {
+      return { ok: true, status: 200, json: async () => ({}), text: async () => body };
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
+  };
+  await probe._detectServerType();
+  await probe._probeOpenAICompatible();
+  body = DSFRONT_METRICS({ running: 1, waiting: 0, gen: 100, prompt: 2000, cached: 1500, prefillSum: 1.5, prefillCount: 2 })
+    .replace(
+      "# TYPE tensorfold:generation_tokens_total counter",
+      "# TYPE tensorfold:generation_tokens_running gauge\n" +
+        "tensorfold:generation_tokens_running 0\n" +
+        "# TYPE tensorfold:generation_tokens_total counter"
+    );
+  probe.lastProbeTime = Date.now() - 5000;
+  const measured = await probe._probeOpenAICompatible();
+  assert.equal(measured.prefillTps, 400);
+  assert.equal(measured.prefillActive, true);
+
+  probe.lastProbeTime = Date.now() - 5000;
+  const stillPrefilling = await probe._probeOpenAICompatible();
+  assert.equal(stillPrefilling.prefillTps, 0);
+  assert.equal(stillPrefilling.prefillTpsSource, null);
+  assert.equal(stillPrefilling.prefillActive, true);
+});
+
 test("a failed /metrics scrape after a good one is not reported as a measured zero", async () => {
   let metricsUp = true;
   const probe = new LlmProbe({ lanIp: "127.0.0.1" }, 8888);
