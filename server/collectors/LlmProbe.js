@@ -1507,7 +1507,23 @@ export class LlmProbe {
       this.generationTpsSource = null;
       this.decodeActive = false;
       this._tensorfoldScrapedCounters = false;
+      const prefillCountBefore = this._tensorfoldPrefillCount;
       await this._applyTensorFoldMetrics(dtSec);
+      // Pico's prefill counters only advance when a request finishes. Keep a
+      // completion rate for the poll that observed it, then report 0 until the
+      // next completion instead of holding a stale one-minute window.
+      const prefillAdvanced =
+        prefillCountBefore != null &&
+        this._tensorfoldPrefillCount != null &&
+        this._tensorfoldPrefillCount > prefillCountBefore;
+      if (this._tensorfoldScrapedCounters === true && !prefillAdvanced) {
+        this.prefillTps = 0;
+        this.prefillTpsSource = null;
+        this.prefillActive = false;
+        this.perStreamPrefillTps = null;
+        this.uncachedPrefillTps = 0;
+        this.cachedPrefillTps = 0;
+      }
       // Only this scrape counts: counters seen on an earlier poll say nothing about a failed one.
       const hadCounters = this._tensorfoldScrapedCounters === true;
       if (this.generationTps > 0) {

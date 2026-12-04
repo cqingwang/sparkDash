@@ -196,6 +196,15 @@ test("a dsfront /metrics yields decode, the prefill split and the request gauges
   assert.equal(snap.cachedPrefillTps, 1600);
   assert.equal(snap.prefillTps, 400);
 
+  // No request finished in the next poll: Pico must report 0, not hold the
+  // previous completion's rate for the rest of the TensorFold window.
+  probe.lastProbeTime = Date.now() - 5000;
+  const idle = await probe._probeOpenAICompatible();
+  assert.equal(idle.prefillTps, 0);
+  assert.equal(idle.prefillTpsSource, null);
+  assert.equal(idle.uncachedPrefillTps, 0);
+  assert.equal(idle.cachedPrefillTps, 0);
+
   // The two request gauges are what the panel's engine tiles read.
   assert.equal(snap.requestsRunning, 2);
   assert.equal(snap.requestsWaiting, 1);
@@ -261,6 +270,34 @@ test("a failed /metrics scrape after a good one is not reported as a measured ze
   probe.lastProbeTime = Date.now() - 5000;
   const snap = await probe._probeOpenAICompatible();
   assert.notEqual(snap.generationTpsSource, "window");
+});
+
+test("a failed /metrics scrape after a good prefill does not erase the last real prefill", async () => {
+  let metricsUp = true;
+  let body = DSFRONT_METRICS({ running: 1, waiting: 0, gen: 100, prompt: 1000, cached: 900, prefillSum: 0.5, prefillCount: 1 });
+  const probe = new LlmProbe({ lanIp: "127.0.0.1" }, 8888);
+  probe._fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/v1/models") {
+      return { ok: true, status: 200, json: async () => PICO_MODELS, text: async () => JSON.stringify(PICO_MODELS) };
+    }
+    if (path === "/metrics" && metricsUp) {
+      return { ok: true, status: 200, json: async () => ({}), text: async () => body };
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
+  };
+  await probe._detectServerType();
+  await probe._probeOpenAICompatible();
+  body = DSFRONT_METRICS({ running: 1, waiting: 0, gen: 100, prompt: 2000, cached: 1500, prefillSum: 1.5, prefillCount: 2 });
+  probe.lastProbeTime = Date.now() - 5000;
+  const measured = await probe._probeOpenAICompatible();
+  assert.equal(measured.prefillTps, 400);
+
+  metricsUp = false;
+  probe.lastProbeTime = Date.now() - 5000;
+  const failed = await probe._probeOpenAICompatible();
+  assert.equal(failed.prefillTps, 400);
+  assert.equal(failed.prefillTpsSource, "completed-split");
 });
 
 // "dsgb10" is a namespace tag, so the match must be exact: another engine's
