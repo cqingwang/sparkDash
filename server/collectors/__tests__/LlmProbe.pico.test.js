@@ -201,6 +201,47 @@ test("a dsfront /metrics yields decode, the prefill split and the request gauges
   assert.equal(snap.requestsWaiting, 1);
 });
 
+test("Pico running tokens make decode live while the completed total stays frozen", async () => {
+  const body = ({ runningTokens, gen }) =>
+    DSFRONT_METRICS({ running: 1, waiting: 0, gen, prompt: 0, cached: 0, prefillSum: 0, prefillCount: 0 })
+      .replace(
+        "# TYPE tensorfold:generation_tokens_total counter",
+        "# TYPE tensorfold:generation_tokens_running gauge\n" +
+          `tensorfold:generation_tokens_running ${runningTokens}\n` +
+          "# TYPE tensorfold:generation_tokens_total counter"
+      );
+  let metrics = body({ runningTokens: 20, gen: 100 });
+  const probe = new LlmProbe({ lanIp: "127.0.0.1" }, 8888);
+  probe._fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/v1/models") {
+      return { ok: true, status: 200, json: async () => PICO_MODELS, text: async () => JSON.stringify(PICO_MODELS) };
+    }
+    if (path === "/metrics") {
+      return { ok: true, status: 200, json: async () => ({}), text: async () => metrics };
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
+  };
+  await probe._detectServerType();
+  await probe._probeOpenAICompatible();
+
+  // 50 more tokens are produced in the 5 s window; the completed total stays at 100 until DONE.
+  metrics = body({ runningTokens: 70, gen: 100 });
+  probe.lastProbeTime = Date.now() - 5000;
+  const live = await probe._probeOpenAICompatible();
+  assert.equal(live.generationTps, 10);
+  assert.equal(live.generationTpsSource, "window");
+  assert.equal(live.decodeActive, true);
+  assert.equal(live.requestsRunning, 1);
+
+  // DONE moves the 70 in-flight tokens to total, so total + running does not regress.
+  metrics = body({ runningTokens: 0, gen: 170 });
+  probe.lastProbeTime = Date.now() - 5000;
+  const done = await probe._probeOpenAICompatible();
+  assert.equal(done.generationTps, 0);
+  assert.equal(done.decodeActive, false);
+});
+
 test("a failed /metrics scrape after a good one is not reported as a measured zero", async () => {
   let metricsUp = true;
   const probe = new LlmProbe({ lanIp: "127.0.0.1" }, 8888);
