@@ -81,6 +81,7 @@ Monitored units run **Linux**, **macOS**, or **Windows** (a Windows PC with an N
 - **Remove agent junk** (Storage → Remove agent junk): finds old agent worktrees, `/tmp` folders, session logs, stale editor servers, scratch scripts and backups; a smart guess ticks only what is clearly junk, and removal goes through the usual delete checks.
 - **Storage Manager on Linux GPU hosts**, not only DGX Sparks.
 - **ignis engines** are recognised with live decode tok/s, KV use and TTFT; **Pico** counters feed decode and the cached/uncached prefill split.
+- **Basalt q4_lite routers** are recognised from their `/health` fingerprint and aggregate `basalt_*` counters feed live decode/prefill, token totals, slots and request gauges.
 - **macOS units** show physical memory and native memory pressure.
 - **Lighter GPU polling** on the local unit: long-running `nvidia-smi` readers instead of a new process per poll; unreadable bandwidth is reported as unknown, not 0 GB/s.
 - **Fleet energy** keeps its series when a unit is offline; the occupancy helper reads DSH 0.2.2.
@@ -164,7 +165,7 @@ Full history: [CHANGELOG.md](./CHANGELOG.md)
 | **Windows hosts** | Windows machines with an AMD iGPU (Strix Halo and friends) are first-class units too: agentless PowerShell over OpenSSH, CPU/RAM/disks/network collectors, and GPU usage straight from the engine performance counters (reads like Task Manager). The Add/Edit wizard has a **Strix Halo / Windows host** unit type |
 | **Live streaming** | WebSocket metrics with configurable poll intervals; central history store for sparklines across tab switches |
 | **Local + remote** | Host metrics via sysfs/proc/`nvidia-smi`; remotes over SSH (key or password) |
-| **LLM probe** | Auto-detects llama.cpp, vLLM, sglang, LM Studio, Ollama, ds4-server, EXL3, TensorFold, FreeToken, Strata, q27, NVIDIA Flare, Locals, Splash, ignis, or infernix; live decode/prefill tok/s from the engine's own counters where it publishes them (not LM Studio or Ollama); cached vs uncached prefill on ds4, llama.cpp, SGLang, q27, and infernix; **daily peak** history on the LLM card |
+| **LLM probe** | Auto-detects llama.cpp, vLLM, sglang, LM Studio, Ollama, ds4-server, EXL3, TensorFold, FreeToken, Strata, Basalt, q27, NVIDIA Flare, Locals, Splash, ignis, or infernix; live decode/prefill tok/s from the engine's own counters where it publishes them (not LM Studio or Ollama); cached vs uncached prefill on ds4, llama.cpp, SGLang, q27, and infernix; **daily peak** history on the LLM card |
 | **LLM server presets** | One-click **LM Studio :1234** / **Ollama :11434** / **TensorFold :8888** presets in the Add wizard's LLM-ports step, the "+ Add LLM port" panel, and each LLM panel's settings (they fill the port number — they install nothing) |
 | **ComfyUI** | Opt-in probe: queue/jobs, progress, cancel, Open link, inventory, overview chip |
 | **Hermes Agent** | Opt-in per unit: background update check (10 min), status badges, one-click or batch `hermes update` |

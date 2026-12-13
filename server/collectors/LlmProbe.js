@@ -64,7 +64,7 @@ const TENSORFOLD_CACHED_PROMPT_COUNTERS = [
   "prefix_cache_hits_total",
 ];
 /** owned_by values that are exactly an engine's own name (each is also its backend type). */
-const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "infernix", "llama-swap"]);
+const OWNED_BY_ENGINES = new Set(["locals", "splash", "tensorfold", "ds4", "sglang", "exl3", "q27", "freetoken", "radiance", "ninfer", "ignis", "infernix", "basalt", "llama-swap"]);
 /** Current SGLang names first. Deprecated aliases still work but log a warning per hit. */
 const SGLANG_SERVER_INFO_PATHS = ["/server_info", "/get_server_info"];
 const SGLANG_MODEL_INFO_PATHS = ["/model_info", "/get_model_info"];
@@ -199,7 +199,7 @@ export class LlmProbe {
     this._nestedEngine = options.nestedEngine === true;
 
     // State
-    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'flare' | 'pico' | 'llama-swap' | null
+    this.backendType = null; // 'vllm' | 'llama.cpp' | 'sglang' | 'lmstudio' | 'ollama' | 'ds4' | 'exl3' | 'q27' | 'tensorfold' | 'ninfer' | 'freetoken' | 'radiance' | 'strata' | 'basalt' | 'flare' | 'pico' | 'llama-swap' | null
     this.serverIsOpenAI = null; // true = OpenAI-compatible
     /** Whether /v1/models (or /slots) answered without credentials. null = unknown. */
     this.authOpen = null;
@@ -815,7 +815,15 @@ export class LlmProbe {
   async _detectServerType() {
     // Strata deliberately provides llama.cpp-shaped /slots, but those slots
     // omit its live decode counters. Check the explicit fingerprint first.
-    if (this.backendType == null || this.backendType === "llama.cpp" || this.backendType === "strata") {
+    // Include vllm: an engine first seen during startup can fall through to the
+    // vLLM default before its own /health fingerprint is ready. Without this,
+    // redetection never revisits /health and the wrong backend is permanent.
+    if (
+      this.backendType == null ||
+      this.backendType === "llama.cpp" ||
+      this.backendType === "strata" ||
+      this.backendType === "vllm"
+    ) {
       let otherServer = false;
       try {
         const healthRes = await this._fetch(`${this.baseUrl}/health`);
@@ -844,6 +852,13 @@ export class LlmProbe {
               typeof serving === "number" && Number.isFinite(serving) && serving > 0
                 ? Math.round(serving)
                 : null;
+            return;
+          }
+          // Basalt's OpenAI router names itself on /health and exposes native
+          // basalt_* Prometheus counters on /metrics?format=prometheus.
+          if (health?.service === "basalt") {
+            this.serverIsOpenAI = true;
+            this.backendType = "basalt";
             return;
           }
           otherServer = isPlain(health) &&
@@ -876,6 +891,7 @@ export class LlmProbe {
       this.backendType !== "tensorfold" &&
       this.backendType !== "freetoken" &&
       this.backendType !== "radiance" &&
+      this.backendType !== "basalt" &&
       this.backendType !== "flare" &&
       this.backendType !== "pico" &&
       this.backendType !== "ignis" &&
@@ -991,6 +1007,8 @@ export class LlmProbe {
       if (/freetoken/i.test(ownedBy)) return "freetoken";
       // Radiance (native RDNA engine) reports owned_by: "radiance" and serves vLLM-format /metrics.
       if (/radiance/i.test(ownedBy)) return "radiance";
+      // Basalt's router owns the native DP4 q4_lite target on the Spark fleet.
+      if (/basalt/i.test(ownedBy)) return "basalt";
       // Ollama's OpenAI-compat /v1/models may report its own name.
       if (/^ollama$/i.test(ownedBy)) return "ollama";
     }
@@ -1205,6 +1223,13 @@ export class LlmProbe {
     );
   }
 
+  /** True when Prometheus /metrics exposes Basalt's native aggregate series. */
+  static _metricsLookLikeBasalt(body) {
+    return /(?:^|\n)basalt_(?:prompt_tokens_total|generation_tokens_total|decode_tokens_per_second|prefill_tokens_per_second)(?:\{|\s)/m.test(
+      String(body || "")
+    );
+  }
+
   // ─── llama-swap (mostlygeek/llama-swap) ──────────────────
   /**
    * llama-swap lists every configured model on /v1/models and loads one on demand. Its
@@ -1284,6 +1309,7 @@ export class LlmProbe {
     let flareInfo = null;
     let servedModelId = null;
     let decodeLanes = null;
+    let declaredBackend = null;
     this.models = [];
     try {
       const modelsRes = await this._fetch(`${this.baseUrl}/v1/models`);
@@ -1300,6 +1326,8 @@ export class LlmProbe {
         );
         this.models = [...new Set(validModels.map((model) => model.id))];
         const model = validModels[0];
+        declaredBackend =
+          typeof model?.backend === "string" ? model.backend.trim().toLowerCase() : null;
         servedModelId = this.models.length > 1
           ? model.id
           : normalizeModelId(model?.id || null);
@@ -1322,7 +1350,9 @@ export class LlmProbe {
     }
 
     // Self-heal backend from owned_by before branching (cheap, no extra HTTP)
-    if (flareCard && this.backendType !== "ds4") {
+    if (declaredBackend === "basalt") {
+      this.backendType = "basalt";
+    } else if (flareCard && this.backendType !== "ds4") {
       this.backendType = "flare";
     } else if (typeof owned === "string") {
       if (/ds4/i.test(owned)) this.backendType = "ds4";
@@ -1357,6 +1387,32 @@ export class LlmProbe {
       const data = await res.json();
       this._applyStrataMetrics(data);
       if (data.live.state === "unloaded") return this._defaultLlm();
+      return this._getSnapshot();
+    }
+
+    if (this.backendType === "basalt") {
+      this._clearEngineMemory();
+      try {
+        const metricsRes = await this._fetch(
+          `${this.baseUrl}/metrics?format=prometheus`,
+          LLM_PROBE_TIMEOUT_MS,
+          { headers: { Accept: "text/plain" } }
+        );
+        const auth = this._noteAuthStatus(metricsRes.status);
+        if (auth === "auth") return this._getSnapshot();
+        if (!metricsRes.ok) {
+          this._markUnmeasured(`Basalt metrics endpoint answered ${metricsRes.status}`);
+          return this._getSnapshot();
+        }
+        const txt = await metricsRes.text();
+        if (!LlmProbe._metricsLookLikeBasalt(txt)) {
+          this._markUnmeasured("Basalt metrics endpoint returned no basalt_* series");
+          return this._getSnapshot();
+        }
+        this._applyBasaltMetrics(txt, dtSec);
+      } catch {
+        this._markUnmeasured("Basalt metrics request failed");
+      }
       return this._getSnapshot();
     }
 
@@ -3800,6 +3856,55 @@ export class LlmProbe {
     this.prefillTps = rate(cur.prefill - prev.prefill);
   }
 
+  /**
+   * Apply Basalt's aggregate router metrics. The router sums four DP workers'
+   * lifetime token counters and publishes the engine's own live decode/prefill
+   * gauges, so the panel does not have to infer a rate from completion deltas.
+   * @param {string} txt
+   */
+  _applyBasaltMetrics(txt) {
+    const metric = (name) => this._getPromMetric(txt, name);
+    const promptTokens = metric("basalt_prompt_tokens_total");
+    const generationTokens = metric("basalt_generation_tokens_total");
+    const cachedTokens = metric("basalt_prefix_cache_hit_tokens_total");
+    const running = metric("basalt_requests_running");
+    const waiting = metric("basalt_requests_waiting");
+    const slotsTotal = metric("basalt_slots_total");
+    const decode = metric("basalt_decode_tokens_per_second");
+    const prefill = metric("basalt_prefill_tokens_per_second");
+    const context = metric("basalt_max_context_tokens");
+    const reading = this._getPromMetricLabeled(txt, "basalt_model_state", "state", "reading");
+    const generating = this._getPromMetricLabeled(txt, "basalt_model_state", "state", "generating");
+    const state = String(txt).match(
+      /^basalt_model_state\{[^}]*state="([^"]+)"[^}]*\}\s+1(?:\.0)?\s*$/m
+    )?.[1] ?? null;
+    const round2 = (value) => Math.max(0, Math.round(Number(value) * 100) / 100);
+
+    this.totalPromptTokens = promptTokens;
+    this.totalOutputTokens = generationTokens ?? 0;
+    this.totalCachedTokens = cachedTokens;
+    this.prefixCacheHitRate =
+      promptTokens != null && promptTokens > 0 && cachedTokens != null
+        ? Math.round((cachedTokens / promptTokens) * 10000) / 10000
+        : null;
+    this.requestsRunning = running;
+    this.requestsWaiting = waiting;
+    this.slotsTotal = slotsTotal != null ? Math.round(slotsTotal) : 0;
+    this.slotsActive = running != null ? Math.round(running) : 0;
+    this.contextLength = context != null && context > 0 ? Math.round(context) : null;
+    this.generationTps = decode != null ? round2(decode) : 0;
+    this.prefillTps = prefill != null ? round2(prefill) : 0;
+    this.generationTpsSource = decode != null ? "live" : null;
+    this.prefillTpsSource = prefill != null ? "live" : null;
+    this.prefillActive = (reading ?? 0) > 0;
+    this.decodeActive = (generating ?? 0) > 0 || (!this.prefillActive && this.generationTps > 0);
+    this.cachedPrefillTps = null;
+    this.uncachedPrefillTps = null;
+    this.perStreamTps = null;
+    this.perStreamPrefillTps = null;
+    this.gpuMemoryUtilization = state === "unloaded" ? 0 : 1;
+  }
+
   _applyVllmMetrics(txt, dtSec) {
     // Optional counters are absent on some builds: clear first so a missing
     // series is unknown this poll, not the previous poll's value.
@@ -4982,7 +5087,10 @@ export class LlmProbe {
       models: metricsLive ? [...this.models] : [],
       // Strata advertises aliases for one loaded engine, sharing its native
       // context limit. Genuine multi-model routers still have no shared limit.
-      contextLength: this.models.length > 1 && this.backendType !== "strata" ? null : this.contextLength,
+      contextLength:
+        this.models.length > 1 && this.backendType !== "strata" && this.backendType !== "basalt"
+          ? null
+          : this.contextLength,
       gpuMemoryUtilization: this.gpuMemoryUtilization,
       slotsActive: this.slotsActive,
       slotsTotal: this.slotsTotal,

@@ -179,6 +179,11 @@ export async function readServerGenerationTokens(baseUrl, opts = {}) {
         /^splash_decode_output_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/gm
       );
       if (splash != null) return splash;
+      // Basalt's q4_lite router aggregates four DP workers' lifetime output counters.
+      const basalt = fromSeries(
+        /^basalt_generation_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/gm
+      );
+      if (basalt != null) return basalt;
       // infernix — committed output tokens, counted from server start.
       const infernix = fromSeries(
         /^infernix_generation_tokens_total(?:\{[^}]*\})?\s+([\d.eE+-]+)\s*$/gm
